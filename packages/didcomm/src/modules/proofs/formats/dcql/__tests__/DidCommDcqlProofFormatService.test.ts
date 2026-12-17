@@ -1,13 +1,18 @@
-import type { DcqlQueryResult, JsonObject, JsonValue } from '@credo-ts/core'
+import type { DcqlQueryResult, DocumentLoaderWithContext, JsonObject, JsonValue } from '@credo-ts/core'
 import {
   CREDENTIALS_CONTEXT_V1_URL,
   CREDENTIALS_CONTEXT_V2_URL,
+  CredoError,
   DcqlService,
   DidResolverService,
   DidsApi,
+  defaultDocumentLoader,
   getEd25519VerificationKey2018,
+  JsonLdModuleConfig,
   Kms,
+  TrustedIssuerContext,
   W3cJsonLdVerifiableCredential,
+  W3cV2CredentialService,
 } from '@credo-ts/core'
 import { getAgentContext } from '../../../../../../../core/tests'
 import { DidCommAttachment, DidCommAttachmentData } from '../../../../../decorators/attachment/DidCommAttachment'
@@ -266,12 +271,19 @@ describe('DidCommDcqlProofFormatService', () => {
     const issuerDid = 'did:example:issuer'
     const { nonce, audience } = request()
     const dereferenceVerificationMethod = vi.fn()
-    const ldpAgentContext = getAgentContext({
-      registerInstances: [
-        [DidsApi, { dereferenceVerificationMethod }],
-        [DidResolverService, {}],
-      ],
-    })
+    const getLdpAgentContext = (documentLoader: DocumentLoaderWithContext) =>
+      getAgentContext({
+        registerInstances: [
+          [DidsApi, { dereferenceVerificationMethod }],
+          [DidResolverService, {}],
+          [JsonLdModuleConfig, new JsonLdModuleConfig({ documentLoader })],
+          [
+            W3cV2CredentialService,
+            { verifyPresentation: vi.fn().mockRejectedValue(new CredoError('verifyPresentation was called')) },
+          ],
+        ],
+      })
+    const ldpAgentContext = getLdpAgentContext(defaultDocumentLoader)
 
     const credential = (overrides: JsonObject = {}): JsonObject => ({
       '@context': [CREDENTIALS_CONTEXT_V2_URL],
@@ -339,8 +351,8 @@ describe('DidCommDcqlProofFormatService', () => {
         ...overrides,
       })
 
-    const processLdpVc = (entry: JsonObject): Promise<boolean> =>
-      dcqlFormatService.processPresentation(ldpAgentContext, {
+    const processLdpVc = (entry: JsonObject, agentContext = ldpAgentContext): Promise<boolean> =>
+      dcqlFormatService.processPresentation(agentContext, {
         proofRecord: proofRecord(),
         requestAttachment: attachment(
           request({
@@ -360,6 +372,7 @@ describe('DidCommDcqlProofFormatService', () => {
 
     beforeEach(() => {
       dereferenceVerificationMethod.mockReset()
+      vi.spyOn(TrustedIssuerContext, 'ensureTrustedSigner').mockResolvedValue({ trustedIssuer: undefined })
       dereferenceVerificationMethod.mockResolvedValue({
         verificationMethod: getEd25519VerificationKey2018({
           id: `${holderDid}#key-1`,
@@ -371,9 +384,94 @@ describe('DidCommDcqlProofFormatService', () => {
       })
     })
 
-    const statusEntry = (type: string): JsonObject => ({ id: 'https://example.com/status#1', type })
+    test('does not offer an AnonCreds credential in the W3C representation', () => {
+      const record = (overrides?: JsonObject) => ({
+        record: { firstCredential: W3cJsonLdVerifiableCredential.fromJson(credentialV11(overrides)) },
+      })
+      const ldpVc = record()
+      const anonCreds = record({
+        proof: {
+          type: 'DataIntegrityProof',
+          cryptosuite: 'anoncreds-2023',
+          verificationMethod: `${issuerDid}#key-1`,
+          proofPurpose: 'assertionMethod',
+          proofValue: 'ueyJzaWduYXR1cmUiOnt9fQ',
+        },
+      })
+      const result = (validCredentials: unknown[]): DcqlQueryResult =>
+        ({
+          credentials: [{ id: 'degree', format: 'ldp_vc' }],
+          credential_matches: {
+            degree: { success: true, credential_query_id: 'degree', valid_credentials: validCredentials },
+          },
+          can_be_satisfied: true,
+        }) as unknown as DcqlQueryResult
+
+      expect(
+        withUnsupportedFormatsUnmatched(result([anonCreds, ldpVc]), [holderDid]).credential_matches.degree
+      ).toEqual(expect.objectContaining({ success: true, valid_credentials: [ldpVc] }))
+      expect(withUnsupportedFormatsUnmatched(result([anonCreds]), [holderDid]).can_be_satisfied).toBe(false)
+    })
 
     test.each([
+      ['a wrong challenge', presentation({ proof: proof({ challenge: 'other' }) })],
+      ['a wrong domain', presentation({ proof: proof({ domain: 'didcomm:did:example:other' }) })],
+      ['a domain array', presentation({ proof: proof({ domain: [audience] }) })],
+      ['a wrong challenge in a VCDM 1.1 presentation', presentationV11({ proof: proofV11({ challenge: 'other' }) })],
+      ['a wrong domain in a VCDM 1.1 presentation', presentationV11({ proof: proofV11({ domain: 'other' }) })],
+      ['no presentation when holder binding is required', credential()],
+    ])('rejects the whole response for %s', async (_, entry) => {
+      await expect(processLdpVc(entry)).rejects.toThrow(/^vp_token entry for 'degree' has a wrong 'nonce' or 'aud'$/)
+    })
+
+    test.each([
+      ['a wrong challenge', presentation({ proof: proof({ challenge: 'other' }) })],
+      ['a wrong challenge in a VCDM 1.1 presentation', presentationV11({ proof: proofV11({ challenge: 'other' }) })],
+      ['no presentation when holder binding is required', credential()],
+      ['no VCDM 1.1 presentation when holder binding is required', credentialV11()],
+    ])('discards %s from an untrusted issuer and does not resolve the holder DID', async (_, entry) => {
+      vi.spyOn(TrustedIssuerContext, 'ensureTrustedSigner').mockRejectedValue(new CredoError('Issuer is not trusted'))
+
+      await expect(processLdpVc(entry)).rejects.toThrow('Discarded presentations: degree: Issuer is not trusted')
+      expect(dereferenceVerificationMethod).not.toHaveBeenCalled()
+    })
+
+    const statusEntry = (type: string): JsonObject => ({ id: 'https://example.com/status#1', type })
+    const unbundledContext = 'https://www.w3.org/ns/credentials/examples/v2'
+
+    test.each([
+      [
+        'a proof purpose other than authentication',
+        presentation({ proof: proof({ proofPurpose: 'assertionMethod' }) }),
+        "ldp_vc presentation proof must have 'proofPurpose' 'authentication'",
+      ],
+      [
+        'two proofs',
+        presentation({ proof: [proof(), proof()] }),
+        'ldp_vc presentation must have exactly one Data Integrity proof',
+      ],
+      [
+        'two credentials',
+        presentation({ verifiableCredential: [credential(), credential()] }),
+        'ldp_vc presentation must hold exactly one Data Integrity credential',
+      ],
+      [
+        'a holder that is not the holder DID',
+        presentation({ holder: 'did:example:other' }),
+        "ldp_vc presentation holder 'did:example:other' is not the holder DID 'did:example:holder'",
+      ],
+      [
+        'subjects with different DIDs',
+        presentation({
+          verifiableCredential: [credential({ credentialSubject: [{ id: holderDid }, { id: 'did:example:other' }] })],
+        }),
+        'ldp_vc credential has no holder DID',
+      ],
+      [
+        'a verification method of another DID',
+        presentation({ proof: proof({ verificationMethod: 'did:example:other#key-1' }) }),
+        "ldp_vc presentation proof 'verificationMethod' must be a DID URL of the holder DID",
+      ],
       [
         'a credentialStatus',
         presentation({
@@ -388,8 +486,58 @@ describe('DidCommDcqlProofFormatService', () => {
         }),
         "ldp_vc credential 'credentialStatus' cannot be checked",
       ],
+      [
+        'a credential context that is not bundled',
+        presentation({
+          verifiableCredential: [credential({ '@context': [CREDENTIALS_CONTEXT_V2_URL, unbundledContext] })],
+        }),
+        `ldp_vc context '${unbundledContext}' is not bundled with Credo`,
+      ],
+      [
+        'an @import in the credential context',
+        presentation({
+          verifiableCredential: [
+            credential({ '@context': [CREDENTIALS_CONTEXT_V2_URL, { '@import': unbundledContext }] }),
+          ],
+        }),
+        `ldp_vc context '${unbundledContext}' is not bundled with Credo`,
+      ],
+      [
+        'a VCDM 1.1 presentation context that is not bundled',
+        presentationV11({ '@context': [CREDENTIALS_CONTEXT_V1_URL, unbundledContext] }),
+        `ldp_vc context '${unbundledContext}' is not bundled with Credo`,
+      ],
+      [
+        'a VCDM 1.1 credential context that is not bundled',
+        presentationV11({
+          verifiableCredential: [credentialV11({ '@context': [CREDENTIALS_CONTEXT_V1_URL, unbundledContext] })],
+        }),
+        `ldp_vc context '${unbundledContext}' is not bundled with Credo`,
+      ],
     ])('discards a presentation with %s', async (_, entry, message) => {
       await expect(processLdpVc(entry)).rejects.toThrow(`Discarded presentations: degree: ${message}`)
+    })
+
+    test.each([
+      ['a bundled context with a fragment', 'https://w3id.org/security/data-integrity/v2#', defaultDocumentLoader],
+      ['a context that a custom documentLoader has to load', unbundledContext, vi.fn()],
+    ])('verifies a presentation with %s', async (_, context, documentLoader) => {
+      const entry = presentation({ '@context': [CREDENTIALS_CONTEXT_V2_URL, context] })
+
+      await expect(processLdpVc(entry, getLdpAgentContext(documentLoader))).rejects.toThrow(
+        'Discarded presentations: degree: verifyPresentation was called'
+      )
+    })
+
+    test("resolves the proof key from the holder DID's authentication relationship", async () => {
+      dereferenceVerificationMethod.mockRejectedValue(new CredoError('not in authentication'))
+
+      await expect(processLdpVc(presentation())).rejects.toThrow(
+        'Discarded presentations: degree: not in authentication'
+      )
+      expect(dereferenceVerificationMethod).toHaveBeenCalledWith(`${holderDid}#key-1`, {
+        allowedPurposes: ['authentication'],
+      })
     })
   })
 })

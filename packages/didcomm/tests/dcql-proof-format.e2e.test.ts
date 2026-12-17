@@ -579,6 +579,43 @@ describe('DCQL proof format over a DIDComm connection', () => {
     ).toContain('The @context has a value that the proof does not cover')
   })
 
+  test('ldp_vc: present a VC Data Model 2.0 credential with a type that no context defines', async () => {
+    const credential = await verifierAgent.w3cV2Credentials.signCredential<ClaimFormat.DiVc>({
+      format: ClaimFormat.DiVc,
+      cryptosuite: 'eddsa-jcs-2022',
+      verificationMethod: issuerKdv.kid,
+      credential: new W3cV2Credential({
+        context: [CREDENTIALS_CONTEXT_V2_URL, CREDENTIALS_UNDEFINED_TERMS_V2_URL],
+        type: ['VerifiableCredential', 'ExampleMembershipCredential'],
+        issuer: issuerKdv.did,
+        validFrom: '2026-01-01T00:00:00Z',
+        credentialSubject: { id: holderKdv.did, member: 'Erika' },
+      }),
+    })
+    await holderAgent.w3cV2Credentials.store({ record: W3cV2CredentialRecord.fromCredential(credential) })
+
+    const { vpToken } = await requestAndPresent({
+      credentials: [
+        {
+          id: 'membership',
+          format: 'ldp_vc',
+          meta: {
+            type_values: [
+              [
+                'https://www.w3.org/2018/credentials#VerifiableCredential',
+                'https://www.w3.org/ns/credentials/undefined-term#ExampleMembershipCredential',
+              ],
+            ],
+          },
+        },
+      ],
+    })
+
+    expect(vpToken.membership).toEqual([
+      expect.objectContaining({ verifiableCredential: [credential.securedCredential] }),
+    ])
+  })
+
   const signSdJwtVc = async (payload: { vct: string; status?: JsonObject }, holderBinding = true): Promise<string> => {
     const { compact } = await verifierAgent.sdJwtVc.sign({
       issuer: { method: 'did', didUrl: issuerKdv.kid },

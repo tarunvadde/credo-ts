@@ -12,19 +12,23 @@ import type {
   SdJwtVc,
 } from '@credo-ts/core'
 import {
+  ANONCREDS_W3C_CREDENTIAL_CRYPTOSUITE,
   asArray,
   CredoError,
   DcqlService,
+  DEFAULT_CONTEXTS,
   DidKey,
   DidsApi,
   decodeW3cV2VerifiablePresentation,
   deepEquality,
+  defaultDocumentLoader,
   getPublicJwkFromVerificationMethod,
   IndyAgentService,
   isJsonObject,
   isNonEmptyArray,
   isW3cV2JsonDocument,
   JsonEncoder,
+  JsonLdModuleConfig,
   JsonTransformer,
   JwsService,
   JwtPayload,
@@ -165,8 +169,18 @@ function getPresentableMatch(
 // RFC 0882 makes presenting a dc+sd-jwt without cnf a MAY, and core always adds a KB-JWT
 function isPresentable(format: string, credential: unknown, createdDids: string[]): boolean {
   if (format === 'dc+sd-jwt') return (credential as SdJwtVc).holder !== undefined
+  if (format === 'ldp_vc' && !isLdpVcCredential(credential)) return false
   const signerDid = getSignerDid(credential)
   return signerDid !== undefined && createdDids.includes(signerDid)
+}
+
+// RFC 0882 leaves AnonCreds credentials in the W3C representation out of ldp_vc, RFC 0771 presents them
+function isLdpVcCredential(credential: unknown): credential is LdpVcCredential {
+  return (
+    credential instanceof W3cV2DataIntegrityVerifiableCredential ||
+    (credential instanceof W3cJsonLdVerifiableCredential &&
+      !credential.anonCredsW3cCredentialCryptosuites.includes(ANONCREDS_W3C_CREDENTIAL_CRYPTOSUITE))
+  )
 }
 
 // The DID whose key signs the presentation of a vc+sd-jwt or ldp_vc credential
@@ -354,7 +368,7 @@ export class DidCommDcqlProofFormatService implements DidCommProofFormatService<
             ? `Credential Query '${credentialQueryId}' cannot be presented with the selected dc+sd-jwt credential, because it has no 'cnf'`
             : credentialQuery.format === 'vc+sd-jwt'
               ? `Credential Query '${credentialQueryId}' cannot be presented with the selected vc+sd-jwt credential, because this agent cannot sign a presentation for its 'cnf'`
-              : `Credential Query '${credentialQueryId}' cannot be presented with the selected ldp_vc credential, because this agent does not control its holder DID`
+              : `Credential Query '${credentialQueryId}' cannot be presented with the selected ldp_vc credential, because this agent does not control its holder DID or it is an AnonCreds credential`
         )
       }
       if (entries.length === 0 || (entries.length > 1 && credentialQuery.multiple !== true)) {
@@ -842,6 +856,8 @@ export class DidCommDcqlProofFormatService implements DidCommProofFormatService<
     }
     if (!asArray(presentation.type).includes('VerifiablePresentation')) {
       // RFC 0882 counts the missing challenge and domain of a bare credential as wrong values
+      const credential = parseLdpVc(presentation)
+      await this.assertTrustedIssuer(agentContext, getLdpVcIssuerId(credential), credential)
       throw new WrongNonceOrAudienceError(credentialQuery.id)
     }
 
@@ -855,6 +871,7 @@ export class DidCommDcqlProofFormatService implements DidCommProofFormatService<
     if (credentials.length !== 1 || !(credential instanceof W3cJsonLdVerifiableCredential)) {
       throw new CredoError('ldp_vc presentation must hold exactly one Data Integrity credential')
     }
+    await this.assertTrustedIssuer(agentContext, getLdpVcIssuerId(credential), credential)
 
     const proofs = asArray(verifiablePresentation.proof)
     const proof = proofs[0]
@@ -880,6 +897,7 @@ export class DidCommDcqlProofFormatService implements DidCommProofFormatService<
       throw new CredoError("ldp_vc presentation proof 'verificationMethod' must be a DID URL of the holder DID")
     }
     await this.resolveDidUrlKey(agentContext, proof.verificationMethod, ['authentication'])
+    this.assertLocalContexts(agentContext, verifiablePresentation.toJson())
     assertNoLdpVcStatus(credential)
 
     const result = await agentContext.resolve(W3cCredentialService).verifyPresentation(agentContext, {
@@ -942,6 +960,7 @@ export class DidCommDcqlProofFormatService implements DidCommProofFormatService<
     if (credentials.length !== 1 || !(credential instanceof W3cV2DataIntegrityVerifiableCredential)) {
       throw new CredoError('ldp_vc presentation must hold exactly one Data Integrity credential')
     }
+    await this.assertTrustedIssuer(agentContext, getLdpVcIssuerId(credential), credential)
 
     const proofs = asArray(verifiablePresentation.securedPresentation.proof)
     const proof = proofs[0]
@@ -972,6 +991,7 @@ export class DidCommDcqlProofFormatService implements DidCommProofFormatService<
       throw new CredoError("ldp_vc presentation proof 'verificationMethod' must be a DID URL of the holder DID")
     }
     await this.resolveDidUrlKey(agentContext, verificationMethod, ['authentication'])
+    this.assertLocalContexts(agentContext, presentation)
     assertNoLdpVcStatus(credential)
 
     const result = await agentContext.resolve(W3cV2CredentialService).verifyPresentation(agentContext, {
@@ -1011,6 +1031,19 @@ export class DidCommDcqlProofFormatService implements DidCommProofFormatService<
     }
 
     return verifiablePresentation
+  }
+
+  // RFC 0882 does not let the verifier retrieve a context it has no local copy of. A custom documentLoader decides
+  // itself what it retrieves
+  private assertLocalContexts(agentContext: AgentContext, document: Record<string, unknown>): void {
+    if (agentContext.resolve(JsonLdModuleConfig).documentLoader !== defaultDocumentLoader) return
+
+    const remoteContext = getContextUrls(document).find((url) => !(url.split('#')[0] in DEFAULT_CONTEXTS))
+    if (remoteContext) {
+      throw new CredoError(
+        `ldp_vc context '${remoteContext}' is not bundled with Credo. Configure a JsonLdModule documentLoader that has a local copy of it and refuses other remote contexts`
+      )
+    }
   }
 
   private async verifySdJwtDc(
@@ -1170,7 +1203,7 @@ export class DidCommDcqlProofFormatService implements DidCommProofFormatService<
   private async assertTrustedIssuer(
     agentContext: AgentContext,
     didUrl: string,
-    credential: SdJwtVc | W3cV2SdJwtVerifiableCredential
+    credential: SdJwtVc | W3cV2SdJwtVerifiableCredential | LdpVcCredential
   ): Promise<void> {
     await TrustedIssuerContext.ensureTrustedSigner(agentContext, {
       signer: { method: 'did', didUrl },
@@ -1290,6 +1323,18 @@ function getAudienceKeys(didDocument: DidDocument): Kms.PublicJwk[] {
   return keys
 }
 
+function parseLdpVc(json: Record<string, unknown>): LdpVcCredential {
+  return isW3cV2JsonDocument(json)
+    ? W3cV2DataIntegrityVerifiableCredential.fromObject({ ...json, proof: json.proof })
+    : W3cJsonLdVerifiableCredential.fromJson(json)
+}
+
+function getLdpVcIssuerId(credential: LdpVcCredential): string {
+  return credential instanceof W3cJsonLdVerifiableCredential
+    ? credential.issuerId
+    : credential.resolvedCredential.issuerId
+}
+
 // RFC 0882 requires a status to be checked when present, and Credo has no status mechanism for these credentials
 function assertNoLdpVcStatus(credential: LdpVcCredential): void {
   const { credentialStatus } =
@@ -1297,6 +1342,18 @@ function assertNoLdpVcStatus(credential: LdpVcCredential): void {
   if (credentialStatus !== undefined) {
     throw new CredoError("ldp_vc credential 'credentialStatus' cannot be checked")
   }
+}
+
+function getContextUrls(value: unknown): string[] {
+  if (Array.isArray(value)) return value.flatMap(getContextUrls)
+  if (!isJsonObject(value)) return []
+
+  return Object.entries(value).flatMap(([key, entry]) => [
+    ...(key === '@context' || key === '@import'
+      ? asArray(entry).filter((context): context is string => typeof context === 'string')
+      : []),
+    ...getContextUrls(entry),
+  ])
 }
 
 // An RFC 3339 date-time as the seconds since the epoch, or undefined when it is not one

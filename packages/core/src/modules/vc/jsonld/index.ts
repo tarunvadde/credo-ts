@@ -2,6 +2,7 @@ import * as jsonldSignatures from '../linked-data-proofs/adapters/jsonld-signatu
 import * as vc from '../linked-data-proofs/adapters/vc-adapter'
 import * as jsonld from './jsonld'
 
+export { DEFAULT_CONTEXTS } from './contexts'
 export { defaultDocumentLoader } from './documentLoader'
 export * from './JsonLdModule'
 export * from './JsonLdModuleConfig'
