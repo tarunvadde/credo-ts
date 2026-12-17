@@ -31,6 +31,7 @@ import {
 } from '../../vc'
 import { CredoDidKeyDiVcEncoded } from '../../vc/data-integrity/__tests__/fixtures/credo-di-vc'
 import { CredoEs256DidJwkJwtVc } from '../../vc/jwt-vc/__tests__/fixtures/credo-jwt-vc'
+import { CredoEs256DidJwkJwtVc as CredoEs256DidJwkJwtVcV2 } from '../../vc/jwt-vc/__tests__/fixtures/credo-jwt-vc-v2'
 import { Ed25519Signature2018Fixtures } from '../../vc/linked-data-proofs/__tests__/fixtures'
 import { Ed25519Signature2018, Ed25519Signature2020 } from '../../vc/linked-data-proofs/signature-suites'
 import { DcqlError } from '../DcqlError'
@@ -210,6 +211,17 @@ describe('DcqlService', () => {
         success: true,
         valid_credentials: [{ record: { id: taggedRecord.id } }],
       })
+    })
+
+    test('throws for a VC Data Model 2.0 record that is not a Data Integrity or SD-JWT credential', async () => {
+      const { agentContext, findByQuery } = setup(vi.fn())
+      findByQuery.mockResolvedValue([
+        new W3cV2CredentialRecord({ credentialInstances: [{ credential: CredoEs256DidJwkJwtVcV2 }] }),
+      ])
+
+      await expect(dcqlService.getCredentialsForRequest(agentContext, dcqlQuery)).rejects.toThrow(
+        new DcqlError(`Unsupported W3C VC 2.0 claim format '${ClaimFormat.JwtW3cVc}'`)
+      )
     })
   })
 

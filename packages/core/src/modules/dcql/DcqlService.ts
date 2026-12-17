@@ -505,13 +505,17 @@ export class DcqlService {
           } satisfies DcqlW3cVcCredential
         }
 
-        return {
-          credential_format: 'vc+sd-jwt',
-          authority: this.getAuthorityForCredential(agentContext, firstCredential),
-          type: asArray(firstCredential.resolvedCredential.type),
-          claims: firstCredential.resolvedCredential.toJSON() as DcqlW3cVcCredential.Claims,
-          cryptographic_holder_binding: hasW3cV2HolderBinding(firstCredential),
-        } satisfies DcqlW3cVcCredential
+        if (firstCredential.claimFormat === ClaimFormat.SdJwtW3cVc) {
+          return {
+            credential_format: 'vc+sd-jwt',
+            authority: this.getAuthorityForCredential(agentContext, firstCredential),
+            type: asArray(firstCredential.resolvedCredential.type),
+            claims: firstCredential.resolvedCredential.toJSON() as DcqlW3cVcCredential.Claims,
+            cryptographic_holder_binding: hasW3cV2HolderBinding(firstCredential),
+          } satisfies DcqlW3cVcCredential
+        }
+
+        throw new DcqlError(`Unsupported W3C VC 2.0 claim format '${firstCredential.claimFormat}'`)
       }
 
       throw new DcqlError('Unsupported record type')
