@@ -1,6 +1,7 @@
 import { getAgentConfig, getAgentContext, mockDereferenceVerificationMethod } from '../../../../../tests/helpers'
 import type { AgentContext } from '../../../../agent/context'
 import { CredoError } from '../../../../error'
+import { MultiBaseEncoder } from '../../../../utils'
 import { DidDocument, DidResolverService, DidsApi, VerificationMethod } from '../../../dids'
 import { KeyManagementApi } from '../../../kms'
 import { Ed25519PublicJwk } from '../../../kms/jwk'
@@ -1201,6 +1202,53 @@ describe('W3cV2DataIntegrityCredentialService', () => {
       expect(verifyResult.isValid).toBe(false)
       expect(verifyResult.validations.signature?.error).toBeDefined()
       expect(verifyResult.validations.signature?.error?.message).toContain('PROOF_VERIFICATION_ERROR')
+    })
+
+    const changedContext = [
+      'https://www.w3.org/ns/credentials/v2',
+      { ExampleCredential: 'https://example.org/vocab#OtherCredential' },
+    ]
+
+    test.each([
+      ['the only proof', (proof: Record<string, unknown>) => proof],
+      ['one of the proofs', (proof: Record<string, unknown>) => [proof, { ...proof, '@context': changedContext }]],
+    ])('verify fails when %s does not cover a top-level context', async (_, getProof) => {
+      const { securedCredential } = await diCredentialService.signCredential(agentContext, {
+        credential: CredoDidKeyDiExampleCredentialToSign as never,
+        format: ClaimFormat.DiVc,
+        cryptosuite: 'eddsa-jcs-2022',
+        verificationMethod,
+      })
+
+      const verifyResult = await diCredentialService.verifyCredential(agentContext, {
+        credential: W3cV2DataIntegrityVerifiableCredential.fromObject({
+          ...securedCredential,
+          '@context': changedContext,
+          proof: getProof(securedCredential.proof as Record<string, unknown>),
+        }),
+      })
+
+      expect(verifyResult.isValid).toBe(false)
+      expect(verifyResult.validations.signature?.error?.message).toContain(
+        'The @context has a value that the proof does not cover'
+      )
+    })
+
+    test('verify passes when the proof has no @context', async () => {
+      const verifyResult = await diCredentialService.verifyCredential(agentContext, {
+        credential: W3cV2DataIntegrityVerifiableCredential.fromObject({
+          ...CredoDidKeyDiExampleCredentialToSign,
+          proof: {
+            type: 'DataIntegrityProof',
+            cryptosuite: 'eddsa-jcs-2022',
+            proofPurpose: 'assertionMethod',
+            verificationMethod,
+            proofValue: MultiBaseEncoder.encode(new Uint8Array(64), 'base58btc'),
+          },
+        }),
+      })
+
+      expect(verifyResult.isValid).toBe(true)
     })
 
     test('verify fails when an unknown top-level context is present after signing', async () => {

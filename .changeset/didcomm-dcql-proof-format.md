@@ -10,6 +10,6 @@ The verifier rejects a KB-JWT or `vp+sd-jwt` whose `iat` is older than the `maxP
 
 Two limits come from core. A `vc+sd-jwt` with a `credentialStatus` is rejected, because Credo can't check W3C VC 2.0 status yet. A `vc+sd-jwt` can only be presented when the agent created the DID it signs with (its `credentialSubject.id`, or its `cnf.kid` DID when it has no subject).
 
-`ldp_vc` covers VC Data Model 1.1 and 2.0 credentials secured with Data Integrity, presented in a Verifiable Presentation with a Data Integrity proof. The proof has `challenge` equal to the request `nonce` and `domain` equal to the request `audience`. An `ldp_vc` credential can only be presented when the agent created the DID in its one `credentialSubject.id`. A VC Data Model 1.1 credential with a `credentialStatus` is rejected, because the 1.1 service can't check it.
+`ldp_vc` covers VC Data Model 1.1 and 2.0 credentials secured with Data Integrity, presented in a Verifiable Presentation with a Data Integrity proof. The proof has `challenge` equal to the request `nonce` and `domain` equal to the request `audience`. An `ldp_vc` credential can only be presented when the agent created the DID in its one `credentialSubject.id`. An `ldp_vc` with a `credentialStatus` is rejected, because Credo can't check it yet.
 
 `DidCommProofFormatService.processRequest` now takes `DidCommProofFormatProcessRequestOptions`, which adds a required `requestMessage`. Custom proof protocols that call `processRequest` on a format service must pass the request message.

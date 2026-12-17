@@ -10,6 +10,7 @@ import type {
 } from '@credo-ts/core'
 import {
   Agent,
+  asArray,
   ClaimFormat,
   CREDENTIALS_CONTEXT_V2_URL,
   CREDENTIALS_UNDEFINED_TERMS_V2_URL,
@@ -34,6 +35,7 @@ import {
   W3cCredentialSchema,
   W3cV2Credential,
   W3cV2CredentialRecord,
+  W3cV2DataIntegrityVerifiableCredential,
   W3cV2EnvelopedVerifiableCredential,
   W3cV2Presentation,
   W3cV2SdJwtCredentialService,
@@ -542,6 +544,39 @@ describe('DCQL proof format over a DIDComm connection', () => {
         verificationMethod: holderKdv.kid,
       },
     })
+  })
+
+  test('ldp_vc: a VC Data Model 2.0 credential whose type is changed by a context added after signing is rejected', async () => {
+    const { securedCredential } = await verifierAgent.w3cV2Credentials.signCredential<ClaimFormat.DiVc>({
+      format: ClaimFormat.DiVc,
+      cryptosuite: 'eddsa-jcs-2022',
+      verificationMethod: issuerKdv.kid,
+      credential: new W3cV2Credential({
+        context: ['https://www.w3.org/ns/credentials/v2', { '@vocab': 'https://example.org/vocab#' }],
+        type: ['VerifiableCredential', 'ExampleLibraryCard'],
+        issuer: issuerKdv.did,
+        validFrom: '2026-01-01T00:00:00Z',
+        credentialSubject: { id: holderKdv.did },
+      }),
+    })
+    const passport = 'https://example.org/vocab#ExamplePassport'
+    const changedCredential = W3cV2DataIntegrityVerifiableCredential.fromObject({
+      ...securedCredential,
+      '@context': [...asArray(securedCredential['@context']), { ExampleLibraryCard: passport }],
+    })
+    await holderAgent.w3cV2Credentials.store({ record: W3cV2CredentialRecord.fromCredential(changedCredential) })
+
+    expect(
+      await presentationRejected({
+        credentials: [
+          {
+            id: 'passport',
+            format: 'ldp_vc',
+            meta: { type_values: [['https://www.w3.org/2018/credentials#VerifiableCredential', passport]] },
+          },
+        ],
+      })
+    ).toContain('The @context has a value that the proof does not cover')
   })
 
   const signSdJwtVc = async (payload: { vct: string; status?: JsonObject }, holderBinding = true): Promise<string> => {

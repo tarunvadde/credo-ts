@@ -4,12 +4,15 @@ import { CredoError } from '../../../error'
 import { injectable } from '../../../plugins'
 import { JsonTransformer, MessageValidator } from '../../../utils'
 import { asArray } from '../../../utils/array'
+import { areObjectsEqual } from '../../../utils/objectEquality'
 import { DidsApi, getPublicJwkFromVerificationMethod } from '../../dids'
 import {
   createW3cDataIntegrityCredoError as createDataIntegrityCredoError,
+  createProofVerificationIssue,
   W3cDataIntegrityCryptosuiteRegistry as DataIntegrityCryptosuiteRegistry,
   type W3cDataIntegrityIssueList as DataIntegrityIssueList,
   W3cDataIntegrityProofService as DataIntegrityProofService,
+  type W3cDataIntegrityProofSet as DataIntegrityProofSet,
 } from '../../w3c-di/internal'
 import { CREDENTIALS_CONTEXT_V2_URL } from '../constants'
 import { JsonLdModuleConfig } from '../jsonld/JsonLdModuleConfig'
@@ -118,6 +121,19 @@ export class W3cV2DataIntegrityCredentialService {
 
     if (!verificationResult.verified) {
       return this.invalidResult(verificationResult.errors, 'credential')
+    }
+
+    // The JCS cryptosuites also verify a credential with contexts that were added after signing
+    const hasUncoveredContext = asArray(securedCredential.proof as DataIntegrityProofSet).some(
+      (proof) =>
+        proof['@context'] !== undefined &&
+        !areObjectsEqual(asArray(securedCredential['@context']), asArray(proof['@context']))
+    )
+    if (hasUncoveredContext) {
+      return this.invalidResult(
+        [createProofVerificationIssue('The @context has a value that the proof does not cover')],
+        'credential'
+      )
     }
 
     const contextResult = await this.contextValidator.validate(agentContext, securedCredential)

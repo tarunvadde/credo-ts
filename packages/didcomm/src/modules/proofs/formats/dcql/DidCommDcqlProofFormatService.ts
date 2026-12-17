@@ -108,6 +108,7 @@ const NON_SELECTIVELY_DISCLOSABLE_PRESENTATION_CLAIMS = ['nonce', 'aud', 'iat']
 type ParsedDcqlQuery = ReturnType<DcqlService['validateDcqlQuery']>
 type DcqlCredentialQuery = ParsedDcqlQuery['credentials'][number]
 type ParsedDcqlRequest = Omit<DcqlRequestAttachment, 'dcql_query'> & { dcql_query: ParsedDcqlQuery }
+type LdpVcCredential = W3cJsonLdVerifiableCredential | W3cV2DataIntegrityVerifiableCredential
 
 class WrongNonceOrAudienceError extends CredoError {
   public constructor(credentialQueryId: string) {
@@ -181,9 +182,7 @@ function getSignerDid(credential: unknown): string | undefined {
 
 // RFC 0882 ldp_vc: the holder DID is the one `credentialSubject.id` the subjects share, a DID without a path,
 // query or fragment; a credential without one has no holder DID. ldp_vc covers VC Data Model 1.1 and 2.0.
-export function getLdpVcHolderDid(
-  credential: W3cJsonLdVerifiableCredential | W3cV2DataIntegrityVerifiableCredential
-): string | undefined {
+export function getLdpVcHolderDid(credential: LdpVcCredential): string | undefined {
   const ids = new Set(
     credential instanceof W3cJsonLdVerifiableCredential
       ? credential.credentialSubjectIds
@@ -881,11 +880,7 @@ export class DidCommDcqlProofFormatService implements DidCommProofFormatService<
       throw new CredoError("ldp_vc presentation proof 'verificationMethod' must be a DID URL of the holder DID")
     }
     await this.resolveDidUrlKey(agentContext, proof.verificationMethod, ['authentication'])
-
-    // RFC 0882 requires a status to be checked when present, and this service has no status mechanism for ldp_vc
-    if (credential.credentialStatus !== undefined) {
-      throw new CredoError("ldp_vc credential 'credentialStatus' cannot be checked")
-    }
+    assertNoLdpVcStatus(credential)
 
     const result = await agentContext.resolve(W3cCredentialService).verifyPresentation(agentContext, {
       presentation: verifiablePresentation,
@@ -930,7 +925,7 @@ export class DidCommDcqlProofFormatService implements DidCommProofFormatService<
   }
 
   // The VC Data Model 2.0 case of verifyLdpVc: W3cV2CredentialService verifies the Data Integrity proofs, the
-  // holder to subject binding, the validity period and the credential status
+  // holder to subject binding and the validity period
   private async verifyDiVp(
     agentContext: AgentContext,
     credentialQuery: DcqlCredentialQuery,
@@ -977,6 +972,7 @@ export class DidCommDcqlProofFormatService implements DidCommProofFormatService<
       throw new CredoError("ldp_vc presentation proof 'verificationMethod' must be a DID URL of the holder DID")
     }
     await this.resolveDidUrlKey(agentContext, verificationMethod, ['authentication'])
+    assertNoLdpVcStatus(credential)
 
     const result = await agentContext.resolve(W3cV2CredentialService).verifyPresentation(agentContext, {
       presentation: verifiablePresentation,
@@ -1292,6 +1288,15 @@ function getAudienceKeys(didDocument: DidDocument): Kms.PublicJwk[] {
   }
 
   return keys
+}
+
+// RFC 0882 requires a status to be checked when present, and Credo has no status mechanism for these credentials
+function assertNoLdpVcStatus(credential: LdpVcCredential): void {
+  const { credentialStatus } =
+    credential instanceof W3cJsonLdVerifiableCredential ? credential : credential.resolvedCredential
+  if (credentialStatus !== undefined) {
+    throw new CredoError("ldp_vc credential 'credentialStatus' cannot be checked")
+  }
 }
 
 // An RFC 3339 date-time as the seconds since the epoch, or undefined when it is not one
